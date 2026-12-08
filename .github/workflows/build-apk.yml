@@ -23,6 +23,7 @@ jobs:
           unzip -q "$ZIP" -d _proj
           ROOT=$(dirname "$(find _proj -name 'settings.gradle*' | head -n1)")
           echo "PROJECT_DIR=$ROOT" >> $GITHUB_ENV
+          echo "ZIP_NAME=$ZIP" >> $GITHUB_ENV
 
       - uses: actions/setup-java@v4
         with:
@@ -37,10 +38,74 @@ jobs:
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
       - name: Build release APK
+        id: build
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      # ---------- on failure: exact reason in the run summary (one tap to copy) ----------
+      - name: Show exact error in summary
+        if: failure() && steps.build.outcome == 'failure'
+        run: |
+          LOG="$GITHUB_WORKSPACE/build.log"
+
+          ERRORS=$(grep -E '^e: |: error: |^error: |AAPT: error|error: ' "$LOG" \
+            | sed -E 's#^e: file://##; s#^e: ##; s#/home/runner/work/[^/]+/[^/]+/##' \
+            | awk '!seen[$0]++' | head -n 40 || true)
+
+          WRONG=$(sed -n '/\* What went wrong:/,/\* Try:/p' "$LOG" | sed '/\* Try:/d' | head -n 30 || true)
+
+          # red annotations at the top of the run page
+          if [ -n "$ERRORS" ]; then
+            echo "$ERRORS" | while IFS= read -r line; do
+              echo "::error title=Build error::${line//%/%25}"
+            done
+          fi
+
+          {
+            echo "## ❌ Build failed"
+            echo
+            echo "Zip used: \`$ZIP_NAME\`"
+            echo
+            echo "Tap the **copy icon** on the box below and paste it in the chat."
+            echo
+            echo '```text'
+            echo "=== COMPILER / RESOURCE ERRORS ==="
+            if [ -n "$ERRORS" ]; then echo "$ERRORS"; else echo "(no 'e:' lines matched)"; fi
+            echo
+            echo "=== GRADLE: WHAT WENT WRONG ==="
+            echo "$WRONG"
+            if [ -z "$ERRORS" ]; then
+              echo
+              echo "=== LAST 60 LOG LINES ==="
+              tail -n 60 "$LOG"
+            fi
+            echo '```'
+            echo
+            echo "_Full log: download the **build-log** artifact below._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build OK summary
+        if: success()
+        run: |
+          {
+            echo "## ✅ Build succeeded"
+            echo
+            echo "Zip used: \`$ZIP_NAME\`"
+            echo
+            ls -lh "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk | awk '{print "- " $9 " (" $5 ")"}'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
           name: BackTube-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+
+      - name: Upload full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
