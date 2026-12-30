@@ -1,0 +1,413 @@
+name: Test App
+
+# Sirf haath se chalta hai: GitHub > Actions > Test App > Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      monkey_events:
+        description: "Random taps (stress test)"
+        default: "3000"
+      all_themes:
+        description: "Saari themes test karo"
+        type: boolean
+        default: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Android Lint
+        continue-on-error: true
+        run: gradle lintDebug
+
+      - name: Enable KVM (fast emulator)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Write test script
+        run: |
+          pip install pillow
+          cat > ui_test.py <<'PY'
+          import os, re, subprocess, time, glob, traceback
+          import xml.etree.ElementTree as ET
+          from PIL import Image
+
+          PKG = "com.kaif.mytube"
+          ACT = PKG + "/.MainActivity"
+          OUT = "report"
+          SHOTS = OUT + "/screenshots"
+          os.makedirs(SHOTS, exist_ok=True)
+          results, ux = [], {}
+
+          def sh(*args, data=None, timeout=60):
+              try:
+                  p = subprocess.run(["adb", *args], input=data, capture_output=True, timeout=timeout)
+                  return p.stdout.decode("utf-8", "replace")
+              except subprocess.TimeoutExpired:
+                  return "TIMEOUT"
+
+          def shell(cmd, **kw):
+              return sh("shell", cmd, **kw)
+
+          def add(status, name, note=""):
+              results.append((status, name, note))
+              print(status, name, note, flush=True)
+
+          def shot(name):
+              path = f"{SHOTS}/{name}.png"
+              with open(path, "wb") as f:
+                  subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=f, timeout=60)
+              return path
+
+          def dump():
+              for _ in range(3):
+                  shell("rm -f /sdcard/ui.xml")
+                  shell("uiautomator dump /sdcard/ui.xml")
+                  raw = sh("exec-out", "cat", "/sdcard/ui.xml")
+                  try:
+                      return ET.fromstring(raw)
+                  except ET.ParseError:
+                      time.sleep(2)
+              return None
+
+          def bounds(n):
+              return tuple(map(int, re.findall(r"-?\d+", n.get("bounds"))))
+
+          def find(rid=None, text=None, tree=None):
+              tree = tree if tree is not None else dump()
+              if tree is None:
+                  return None
+              for n in tree.iter("node"):
+                  if rid and n.get("resource-id") == f"{PKG}:id/{rid}":
+                      return n
+                  if text and text.lower() in n.get("text", "").lower():
+                      return n
+              return None
+
+          def tap_xy(x, y, wait=2):
+              shell(f"input tap {int(x)} {int(y)}")
+              time.sleep(wait)
+
+          def tap(node, wait=2):
+              if node is None:
+                  return False
+              x1, y1, x2, y2 = bounds(node)
+              tap_xy((x1 + x2) / 2, (y1 + y2) / 2, wait)
+              return True
+
+          def density():
+              found = re.findall(r"density: (\d+)", shell("wm density"))
+              return int(found[-1]) / 160 if found else 2.625
+
+          def nav(index, wait=3):
+              # Bottom bar canvas par draw hoti hai, isliye jagah calculate karke tap
+              bar = find("bottomNav")
+              if bar is None:
+                  return False
+              x1, y1, x2, _ = bounds(bar)
+              d = density()
+              slot = (x2 - x1 - 40 * d) / 4
+              tap_xy(x1 + 20 * d + slot * (index + 0.5), y1 + 35 * d, wait)
+              return True
+
+          crash_seen = set()
+
+          def check_crash(where):
+              log = sh("logcat", "-d", "-v", "brief", timeout=90)
+              report = shell(f"run-as {PKG} cat files/crash.txt 2>/dev/null")
+              bad = None
+              if report.strip():
+                  bad = report
+              elif re.search(r"FATAL EXCEPTION[\s\S]{0,300}" + re.escape(PKG), log):
+                  bad = log[log.rfind("FATAL EXCEPTION"):][:6000]
+              elif "ANR in " + PKG in log:
+                  bad = log[log.rfind("ANR in " + PKG):][:6000]
+              if bad:
+                  name = re.sub(r"\W+", "_", where)
+                  open(f"{OUT}/crash_{name}.txt", "w").write(bad)
+                  shot("CRASH_" + name)
+                  if where not in crash_seen:
+                      crash_seen.add(where)
+                      add("FAIL", f"Crash/ANR: {where}", f"crash_{name}.txt dekho")
+                  shell(f"run-as {PKG} rm -f files/crash.txt")
+                  sh("logcat", "-c")
+              return bool(bad)
+
+          def launch():
+              shell(f"am force-stop {PKG}")
+              out = shell(f"am start -W -n {ACT}")
+              time.sleep(5)
+              m = re.search(r"TotalTime: (\d+)", out)
+              return int(m.group(1)) if m else None
+
+          def set_theme(theme):
+              shell(f"am force-stop {PKG}")
+              xml = ('<?xml version="1.0" encoding="utf-8"?><map>'
+                     f'<string name="appTheme">{theme}</string></map>')
+              sh("shell", f"run-as {PKG} sh -c 'mkdir -p shared_prefs; cat > shared_prefs/mytube.xml'",
+                 data=xml.encode())
+
+          def audit(screen):
+              tree = dump()
+              if tree is None:
+                  add("WARN", f"UI read nahi hua: {screen}")
+                  return
+              d = density()
+              for n in tree.iter("node"):
+                  if n.get("package") != PKG or n.get("clickable") != "true":
+                      continue
+                  x1, y1, x2, y2 = bounds(n)
+                  w, h = (x2 - x1) / d, (y2 - y1) / d
+                  ident = n.get("resource-id", "").split("/")[-1] or n.get("text") or n.get("class")
+                  if 8 < min(w, h) < 47.5:
+                      ux.setdefault(("Chhota button (<48dp)", ident), f"{w:.0f}x{h:.0f}dp, {screen}")
+                  labelled = any(c.get("text") or c.get("content-desc") for c in n.iter("node"))
+                  if not labelled and "Image" in n.get("class", ""):
+                      ux.setdefault(("Label nahi (screen reader)", ident), screen)
+
+          def lum(rgb):
+              def f(c):
+                  c /= 255
+                  return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+              r, g, b = rgb[:3]
+              return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+          def ratio(a, b):
+              hi, lo = sorted((lum(a), lum(b)), reverse=True)
+              return (hi + 0.05) / (lo + 0.05)
+
+          def check_visible(rid, theme, path):
+              node = find(rid)
+              if node is None:
+                  return
+              px = list(Image.open(path).convert("RGB").crop(bounds(node)).getdata())
+              px.sort(key=lum)
+              r = ratio(px[len(px) // 100], px[-1 - len(px) // 100])
+              if r < 3:
+                  add("FAIL", f"{rid} mushkil se dikhta hai ({theme})", f"contrast {r:.1f}:1")
+              else:
+                  add("PASS", f"{rid} dikh raha hai ({theme})", f"{r:.1f}:1")
+
+          def theme_contrast():
+              src = open("app/src/main/java/com/kaif/mytube/AppThemeConfig.kt").read()
+              themes = []
+              for block in src.split("AppThemeSpec(")[1:]:
+                  tid = re.search(r'id = "(\w+)"', block)
+                  if not tid:
+                      continue
+                  col = {k: tuple(bytes.fromhex(v)) for k, v in
+                         re.findall(r'(\w+) = Color\.parseColor\("#([0-9A-Fa-f]{6})"\)', block)}
+                  themes.append(tid.group(1))
+                  # App ka rule: accent halka ho to dark text, warna safed
+                  on = (17, 17, 17) if lum(col["accent"]) > 0.55 else (255, 255, 255)
+                  for label, fg, bg in [("accent button text", on, col["accent"]),
+                                        ("secondary text", col["textSecondary"], col["bg"]),
+                                        ("secondary text on card", col["textSecondary"], col["surface"])]:
+                      r = ratio(fg, bg)
+                      if r < 4.5:
+                          ux[("Kam contrast (<4.5)", f"{tid.group(1)}: {label}")] = f"{r:.1f}:1"
+              return themes
+
+          def player_flow(theme):
+              shell(f"am start -W -a android.intent.action.VIEW -d https://youtu.be/jNQXAC9IVRw -n {ACT}")
+              time.sleep(15)
+              shot(f"{theme}_5_player")
+              if find("playerPage") is None:
+                  add("WARN", f"Video nahi khula ({theme})", "YouTube ne GitHub server block kiya ho sakta hai")
+                  return
+              add("PASS", f"Player khula ({theme})")
+              audit("player")
+              shell("input swipe 500 1800 500 700 400")
+              time.sleep(2)
+              shot(f"{theme}_6_player_scrolled")
+              shell("input keyevent BACK")
+              time.sleep(3)
+              path = shot(f"{theme}_7_miniplayer")
+              if find("miniPlayer") is not None:
+                  audit("mini player")
+                  check_visible("miniPlay", theme, path)
+                  check_visible("miniClose", theme, path)
+              else:
+                  add("WARN", f"Mini player nahi mila ({theme})")
+
+          def theme_tour(theme):
+              set_theme(theme)
+              ms = launch()
+              if ms is None:
+                  add("WARN", f"Start time nahi mila ({theme})")
+              else:
+                  add("PASS" if ms < 3000 else "WARN", f"Cold start ({theme})", f"{ms} ms")
+              for i, screen in enumerate(["home", "subs", "search", "library"]):
+                  if not nav(i):
+                      add("FAIL", f"Bottom bar nahi mili ({theme}/{screen})")
+                      break
+                  shot(f"{theme}_{i + 1}_{screen}")
+                  audit(screen)
+                  if screen == "library":
+                      shell("input swipe 500 1800 500 600 400")
+                      time.sleep(1)
+                      shot(f"{theme}_4_library_bottom")
+                  check_crash(f"{theme} {screen}")
+              player_flow(theme)
+              check_crash(f"{theme} player")
+
+          def search_flow():
+              set_theme("youtube_dark")
+              launch()
+              nav(2)
+              if not tap(find("searchInput")):
+                  add("FAIL", "Search box nahi mila")
+                  return
+              shell("input text lofi%smusic")
+              time.sleep(3)
+              shot("search_1_suggestions")
+              shell("input keyevent ENTER")
+              time.sleep(10)
+              shot("search_2_results")
+              audit("search results")
+              for _ in range(6):
+                  shell("input swipe 500 1800 500 500 150")
+              shot("search_3_after_fast_scroll")
+              check_crash("search")
+
+          def stress_cases():
+              set_theme("youtube_dark")
+              cases = [
+                  ("large_font", "settings put system font_scale 1.3", "settings put system font_scale 1.0"),
+                  ("small_screen", "wm size 720x1280; wm density 320", "wm size reset; wm density reset"),
+                  ("landscape", "settings put system accelerometer_rotation 0; settings put system user_rotation 1",
+                   "settings put system user_rotation 0"),
+                  ("offline", "svc wifi disable; svc data disable", "svc wifi enable; svc data enable"),
+              ]
+              for name, on, off in cases:
+                  try:
+                      shell(on)
+                      time.sleep(2)
+                      launch()
+                      shot(f"case_{name}_home")
+                      if name != "landscape":
+                          nav(3)
+                          shot(f"case_{name}_library")
+                      if not check_crash(name):
+                          add("PASS", f"Case: {name}", "screenshot khud dekho")
+                  finally:
+                      shell(off)
+                      time.sleep(3)
+
+              launch()
+              for i in range(5):
+                  shell("input keyevent HOME")
+                  time.sleep(1)
+                  shell(f"am start -n {ACT}")
+                  shell(f"settings put system user_rotation {i % 2}")
+                  time.sleep(2)
+              shell("settings put system user_rotation 0")
+              if not check_crash("background and rotate"):
+                  add("PASS", "Background/foreground + rotate 5 baar")
+
+              for bad in ["https://youtube.com/watch?v=invalid000", "https://youtu.be/"]:
+                  shell(f"am start -W -a android.intent.action.VIEW -d '{bad}' -n {ACT}")
+                  time.sleep(5)
+              if not check_crash("bad links"):
+                  add("PASS", "Galat links par crash nahi")
+
+          def monkey():
+              events = os.environ.get("MONKEY_EVENTS", "3000")
+              events = int(events) if events.isdigit() else 3000
+              launch()
+              out = shell(f"monkey -p {PKG} -s 42 --throttle 120 --pct-syskeys 0 "
+                          f"--pct-anyevent 0 -v {events}", timeout=900)
+              open(f"{OUT}/monkey.txt", "w").write(out)
+              time.sleep(3)
+              if not check_crash("monkey"):
+                  if "Events injected" in out:
+                      add("PASS", f"Monkey test: {events} random events")
+                  else:
+                      add("WARN", "Monkey test poora nahi hua", "monkey.txt dekho")
+
+          def write_report():
+              icons = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌"}
+              count = {k: sum(r[0] == k for r in results) for k in icons}
+              lines = ["# MyTube Test Report", "",
+                       " | ".join(f"{icons[k]} {k}: {count[k]}" for k in icons), "",
+                       "| | Test | Detail |", "|---|---|---|"]
+              for s, n, note in sorted(results, key=lambda r: ["FAIL", "WARN", "PASS"].index(r[0])):
+                  lines.append(f"| {icons[s]} | {n} | {note} |")
+              lines += ["", f"## UI/UX issues ({len(ux)})", "", "| Problem | Kahan | Detail |", "|---|---|---|"]
+              lines += [f"| {k} | {w} | {v} |" for (k, w), v in sorted(ux.items())]
+              lines += ["", f"Screenshots: {len(glob.glob(SHOTS + '/*.png'))}"]
+              open(f"{OUT}/report.md", "w").write("\n".join(lines) + "\n")
+
+          def safe(name, fn, *args):
+              try:
+                  fn(*args)
+              except Exception as e:
+                  traceback.print_exc()
+                  add("FAIL", f"Test step toot gaya: {name}", str(e)[:150].replace("|", "/"))
+              write_report()
+
+          apk = glob.glob("app/build/outputs/apk/debug/*.apk")[0]
+          add("PASS", "APK build", f"{os.path.getsize(apk) / 1e6:.1f} MB")
+          if "Success" not in sh("install", "-r", "-g", apk, timeout=240):
+              add("FAIL", "APK install nahi hui")
+              write_report()
+              raise SystemExit(1)
+          shell("settings put system screen_off_timeout 1800000")
+          sh("logcat", "-G", "8M")
+          sh("logcat", "-c")
+
+          themes = theme_contrast()
+          if os.environ.get("ALL_THEMES") != "true":
+              themes = ["youtube_dark", "clean_light"]
+          for t in themes:
+              safe(t, theme_tour, t)
+          safe("search", search_flow)
+          safe("edge cases", stress_cases)
+          safe("monkey", monkey)
+
+          open(f"{OUT}/memory.txt", "w").write(shell(f"dumpsys meminfo {PKG}"))
+          open(f"{OUT}/frames.txt", "w").write(shell(f"dumpsys gfxinfo {PKG}"))
+          open(f"{OUT}/logcat.txt", "w").write(sh("logcat", "-d", timeout=120))
+          write_report()
+          raise SystemExit(1 if any(r[0] == "FAIL" for r in results) else 0)
+          PY
+
+      - name: Run tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          MONKEY_EVENTS: ${{ inputs.monkey_events }}
+          ALL_THEMES: ${{ inputs.all_themes }}
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: python3 ui_test.py
+
+      - name: Show report
+        if: always()
+        run: |
+          mkdir -p report
+          cp app/build/reports/lint-results-debug.* report/ 2>/dev/null || true
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY" || echo "Report nahi bani, logs dekho" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyTube-test-report
+          path: report/
